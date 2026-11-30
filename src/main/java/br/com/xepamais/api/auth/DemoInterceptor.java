@@ -6,20 +6,23 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Set;
 
-// As contas da demonstração são usadas por todo mundo ao mesmo tempo
+// As contas da demonstração são usadas por todo mundo ao mesmo tempo.
+// A rota é reconhecida pelo padrão escolhido pelo Spring (ex.: "/api/conta/{idConta}/senha"),
+// e não pelo texto cru do endereço, para não ser contornada com o id codificado.
 @Configuration
 public class DemoInterceptor implements HandlerInterceptor, WebMvcConfigurer {
-    private static final Pattern BLOQUEADAS = Pattern.compile(
-            "^(?:PUT /api/conta/(\\d+)/senha"
-                    + "|DELETE /api/conta/(\\d+)"
-                    + "|DELETE /api/conta/(\\d+)/dispositivos(?:/\\d+)?"
-                    + "|PUT /api/feirante/(\\d+)/plano)$");
+    private static final Set<String> BLOQUEADAS = Set.of(
+            "PUT /api/conta/{idConta}/senha",
+            "DELETE /api/conta/{idConta}",
+            "DELETE /api/conta/{idConta}/dispositivos",
+            "DELETE /api/conta/{idConta}/dispositivos/{idDispositivo}",
+            "PUT /api/feirante/{idConta}/plano");
 
     private final ContaRepository contaRepository;
 
@@ -34,22 +37,14 @@ public class DemoInterceptor implements HandlerInterceptor, WebMvcConfigurer {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-        String caminho = request.getRequestURI().substring(request.getContextPath().length());
-        Matcher rota = BLOQUEADAS.matcher(request.getMethod().toUpperCase() + " " + caminho);
-        if (!rota.matches()) return true;
+        String padrao = (String) request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        if (padrao == null || !BLOQUEADAS.contains(request.getMethod().toUpperCase() + " " + padrao)) return true;
 
-        Integer idConta = null;
-        for (int grupo = 1; grupo <= rota.groupCount() && idConta == null; grupo++) {
-            if (rota.group(grupo) != null) idConta = Integer.valueOf(rota.group(grupo));
-        }
-        boolean demo = false;
-        if (idConta != null) {
-            Conta conta = contaRepository.findById(idConta).orElse(null);
-            if (conta != null && ContaDemo.ehDemo(conta.getEmail())) {
-                demo = true;
-            }
-        }
-        if (!demo) return true;
+        // O ContaInterceptor (que roda antes) já conferiu que o token é desta conta
+        Object idConta = request.getAttribute(ContaInterceptor.ATRIBUTO_CONTA);
+        if (!(idConta instanceof Integer id)) return true;
+        Conta conta = contaRepository.findById(id).orElse(null);
+        if (conta == null || !ContaDemo.ehDemo(conta.getEmail())) return true;
 
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);
         response.setContentType("application/json;charset=UTF-8");

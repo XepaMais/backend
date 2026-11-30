@@ -25,7 +25,17 @@ public class PedidoService {
     static final String ORIGEM_XEPA = "Venda de xepa pelo Xepa+";
     static final String PENDENTE_RETIRADA = "Pendente de retirada";
     static final String RETIRADO = "Retirado";
-    private static final BigDecimal TAXA_ENTREGA_MAXIMA = new BigDecimal("100.00");
+    // Faixa da tabela de frete do app (front: modulos/usuario/servicos/frete.js -> TABELA_FRETE):
+    // R$ 4,99 até 2 km + R$ 1,50 por km extra, até o raio máximo de 15 km. Mudou lá? Mude aqui.
+    static final BigDecimal TAXA_ENTREGA_MINIMA = new BigDecimal("4.99");
+    static final BigDecimal TAXA_ENTREGA_MAXIMA = new BigDecimal("24.49");
+    // Diferença tolerada entre o total que a pessoa viu e o calculado aqui (arredondamentos)
+    private static final BigDecimal TOLERANCIA_TOTAL = new BigDecimal("0.02");
+    // Mesmo pedido enviado de novo nesse intervalo (clique duplo, rede instável) não vira outra compra
+    static final java.time.Duration JANELA_COMPRA_REPETIDA = java.time.Duration.ofMinutes(2);
+    // Tentativas erradas do código de retirada por pedido antes de bloquear por um tempo
+    private static final int TENTATIVAS_CODIGO = 5;
+    private static final long BLOQUEIO_CODIGO_MS = 15 * 60 * 1000L;
     private static final BigDecimal CEM = new BigDecimal("100");
 
     // Peso médio da xepa por categoria, em kg
@@ -52,6 +62,9 @@ public class PedidoService {
     private final PlanoService planoService;
     private final ChatRepository chatRepository;
     private final AvaliacaoRepository avaliacaoRepository;
+    private final CarrinhoRepository carrinhoRepository;
+    // idPedido -> {falhas, primeira falha em ms}
+    private final Map<Integer, long[]> falhasCodigo = new java.util.concurrent.ConcurrentHashMap<>();
 
     public PedidoService(ConsumidorService consumidorService, XepaRepository xepaRepository,
                          PedidoRepository pedidoRepository, ItemPedidoRepository itemPedidoRepository,
@@ -59,7 +72,8 @@ public class PedidoService {
                          TipoPagamentoRepository tipoPagamentoRepository, RendaRepository rendaRepository,
                          OrigemRendaRepository origemRendaRepository, FeiranteRepository feiranteRepository,
                          ChatRepository chatRepository, PlanoService planoService,
-                         AvaliacaoRepository avaliacaoRepository) {
+                         AvaliacaoRepository avaliacaoRepository, CarrinhoRepository carrinhoRepository) {
+        this.carrinhoRepository = carrinhoRepository;
         this.consumidorService = consumidorService;
         this.xepaRepository = xepaRepository;
         this.pedidoRepository = pedidoRepository;
@@ -80,6 +94,10 @@ public class PedidoService {
     // "Já fiz o pagamento"
     @Transactional
     public List<PedidoResponse> finalizarCompra(Integer idConta, CheckoutRequest request) {
+        // Primeira coisa da transação: trava o carrinho da conta. Dois "Já fiz o pagamento" ao mesmo
+        // tempo (clique duplo, nova tentativa da rede) passam um de cada vez, e o segundo enxerga o
+        // pedido que o primeiro gravou (ver compraRepetida).
+        carrinhoRepository.travarDaConta(idConta);
         Consumidor consumidor = consumidorService.consumidor(idConta);
         Carrinho carrinho = consumidorService.carrinhoDo(consumidor);
 
@@ -91,6 +109,12 @@ public class PedidoService {
         }
         if (pedidos.isEmpty()) {
             throw ConsumidorService.invalido("Seu carrinho está vazio.");
+        }
+
+        // Mesma compra repetida em poucos minutos: devolve os pedidos já feitos em vez de cobrar de novo
+        List<Pedido> repetidos = compraRepetida(consumidor, pedidos);
+        if (!repetidos.isEmpty()) {
+            return respostas(repetidos);
         }
 
         RecebimentoRequest recebimento = null;
@@ -149,29 +173,46 @@ public class PedidoService {
             porFeirante.get(dono).add(idXepa);
         }
 
+        // Valores calculados aqui, com o preço do banco (o front não é fonte de preço)
+        Map<Feirante, BigDecimal> subtotais = new HashMap<>();
+        Map<Feirante, BigDecimal> taxas = new HashMap<>();
+        // Cada feira é uma entrega: o frete dela entra uma vez só, mesmo com vários feirantes nela
+        Set<String> feirasCobradas = new HashSet<>();
+        BigDecimal totalCompra = BigDecimal.ZERO;
+        for (Feirante feirante : porFeirante.keySet()) {
+            BigDecimal subtotal = BigDecimal.ZERO;
+            BigDecimal taxaEntrega = BigDecimal.ZERO;
+            for (Integer idXepa : porFeirante.get(feirante)) {
+                subtotal = subtotal.add(xepas.get(idXepa).getPreco().multiply(pedidos.get(idXepa)));
+                String nomeFeira = xepas.get(idXepa).getFeira().getNome().trim().toLowerCase(Locale.ROOT);
+                if (entrega && feirasCobradas.add(nomeFeira)) {
+                    BigDecimal frete = fretes.get(nomeFeira);
+                    if (frete == null) {
+                        throw ConsumidorService.invalido(
+                                "Calcule de novo a taxa de entrega no carrinho antes de pagar.");
+                    }
+                    taxaEntrega = taxaEntrega.add(frete);
+                }
+            }
+            subtotal = subtotal.setScale(2, RoundingMode.HALF_UP);
+            subtotais.put(feirante, subtotal);
+            taxas.put(feirante, taxaEntrega);
+            totalCompra = totalCompra.add(subtotal).add(taxaEntrega);
+        }
+
+        // O total que a pessoa viu na tela precisa bater com o daqui (preço pode ter mudado no meio)
+        BigDecimal totalEsperado = request == null ? null : request.totalEsperado();
+        if (totalEsperado != null && totalEsperado.subtract(totalCompra).abs().compareTo(TOLERANCIA_TOTAL) > 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "O valor das xepas mudou desde que você abriu "
+                    + "o carrinho. O novo total é R$ " + totalCompra.setScale(2, RoundingMode.HALF_UP).toPlainString()
+                    .replace('.', ',') + ". Confira o carrinho e confirme de novo.");
+        }
+
         List<Pedido> criados = new ArrayList<>();
         for (Feirante feirante : porFeirante.keySet()) {
             List<Integer> idsXepas = porFeirante.get(feirante);
-
-            BigDecimal subtotal = BigDecimal.ZERO;
-            for (Integer idXepa : idsXepas) {
-                subtotal = subtotal.add(xepas.get(idXepa).getPreco().multiply(pedidos.get(idXepa)));
-            }
-            subtotal = subtotal.setScale(2, RoundingMode.HALF_UP);
-
-            // Frete: soma o frete de cada feira desse feirante (cada feira só uma vez)
-            BigDecimal taxaEntrega = BigDecimal.ZERO;
-            List<String> feirasSomadas = new ArrayList<>();
-            for (Integer idXepa : idsXepas) {
-                String nomeFeira = xepas.get(idXepa).getFeira().getNome();
-                if (!feirasSomadas.contains(nomeFeira)) {
-                    feirasSomadas.add(nomeFeira);
-                    BigDecimal frete = fretes.get(nomeFeira.toLowerCase(Locale.ROOT));
-                    if (frete != null) {
-                        taxaEntrega = taxaEntrega.add(frete);
-                    }
-                }
-            }
+            BigDecimal subtotal = subtotais.get(feirante);
+            BigDecimal taxaEntrega = taxas.get(feirante);
 
             // Comissão do plano do feirante
             BigDecimal percentual = planoService.comissaoDo(feirante);
@@ -375,9 +416,21 @@ public class PedidoService {
         if (request != null && request.codigo() != null) {
             codigo = request.codigo().trim();
         }
+        // O código tem só 4 dígitos: sem limite daria para "chutar" todos e marcar como retirado
+        // um pedido que o consumidor não recebeu (e aí ele não consegue mais cancelar).
+        long agora = System.currentTimeMillis();
+        long[] falhas = falhasCodigo.get(pedido.getId());
+        if (falhas != null && falhas[0] >= TENTATIVAS_CODIGO && agora - falhas[1] < BLOQUEIO_CODIGO_MS) {
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Muitas tentativas com código errado. Peça o código ao cliente e tente de novo em 15 minutos.");
+        }
         if (!codigo.equals(pedido.getCodigoRetirada())) {
+            falhasCodigo.compute(pedido.getId(), (id, r) -> r == null || agora - r[1] >= BLOQUEIO_CODIGO_MS
+                    ? new long[]{1, agora} : new long[]{r[0] + 1, r[1]});
+            if (falhasCodigo.size() > 50_000) falhasCodigo.clear(); // evita crescer sem limite
             throw ConsumidorService.invalido("Código de retirada incorreto.");
         }
+        falhasCodigo.remove(pedido.getId());
         marcarRetirado(pedido);
         return resposta(pedido).semCodigo();
     }
@@ -464,6 +517,45 @@ public class PedidoService {
     }
 
     // Auxiliares
+
+    // Pedidos (não cancelados) dos últimos minutos que, juntos, têm exatamente as mesmas xepas e
+    // quantidades desta compra. Vazio = é uma compra nova.
+    private List<Pedido> compraRepetida(Consumidor consumidor, Map<Integer, BigDecimal> itens) {
+        LocalDateTime desde = LocalDateTime.now(XepaService.FUSO).minus(JANELA_COMPRA_REPETIDA);
+        List<Pedido> recentes = new ArrayList<>();
+        for (Pedido p : pedidoRepository.findByConsumidor_IdAndDataPedidoAfter(consumidor.getId(), desde)) {
+            if (!"CANCELADO".equals(p.getStatus())) {
+                recentes.add(p);
+            }
+        }
+        if (recentes.isEmpty()) {
+            return List.of();
+        }
+        Map<Integer, List<ItemPedido>> itensPorPedido = itensPorPedido(recentes);
+        Map<Integer, BigDecimal> cobertos = new HashMap<>();
+        List<Pedido> iguais = new ArrayList<>();
+        for (Pedido p : recentes) {
+            List<ItemPedido> doPedido = itensPorPedido.getOrDefault(p.getId(), List.of());
+            boolean mesmoPedido = !doPedido.isEmpty();
+            for (ItemPedido item : doPedido) {
+                BigDecimal qtd = itens.get(item.getXepa().getId());
+                if (qtd == null || qtd.compareTo(item.getQuantidade()) != 0
+                        || cobertos.containsKey(item.getXepa().getId())) {
+                    mesmoPedido = false;
+                }
+            }
+            if (mesmoPedido) {
+                iguais.add(p);
+                for (ItemPedido item : doPedido) {
+                    cobertos.put(item.getXepa().getId(), item.getQuantidade());
+                }
+            }
+        }
+        if (!cobertos.keySet().equals(itens.keySet())) {
+            return List.of();
+        }
+        return iguais;
+    }
 
     private Feirante feirante(Integer idConta) {
         Feirante feirante = feiranteRepository.findByConta_Id(idConta).orElse(null);
@@ -641,8 +733,9 @@ public class PedidoService {
             if (frete == null || vazio(frete.feira()) || frete.valor() == null) {
                 continue;
             }
-            if (frete.valor().signum() < 0 || frete.valor().compareTo(TAXA_ENTREGA_MAXIMA) > 0) {
-                throw ConsumidorService.invalido("Taxa de entrega inválida.");
+            // O valor vem do cálculo do front (distância): aqui só se aceita o que a tabela permite
+            if (frete.valor().compareTo(TAXA_ENTREGA_MINIMA) < 0 || frete.valor().compareTo(TAXA_ENTREGA_MAXIMA) > 0) {
+                throw ConsumidorService.invalido("Taxa de entrega inválida. Calcule de novo no carrinho.");
             }
             mapa.put(frete.feira().trim().toLowerCase(Locale.ROOT), frete.valor().setScale(2, RoundingMode.HALF_UP));
         }

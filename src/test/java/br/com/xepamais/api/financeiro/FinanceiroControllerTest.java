@@ -2,12 +2,20 @@ package br.com.xepamais.api.financeiro;
 
 import br.com.xepamais.api.database.model.CategoriaDespesa;
 import br.com.xepamais.api.database.model.Conta;
+import br.com.xepamais.api.database.model.Consumidor;
 import br.com.xepamais.api.database.model.Feirante;
 import br.com.xepamais.api.database.model.OrigemRenda;
+import br.com.xepamais.api.database.model.Pedido;
+import br.com.xepamais.api.database.model.Renda;
 import br.com.xepamais.api.database.repository.CategoriaDespesaRepository;
+import br.com.xepamais.api.database.repository.ConsumidorRepository;
 import br.com.xepamais.api.database.repository.ContaRepository;
 import br.com.xepamais.api.database.repository.FeiranteRepository;
 import br.com.xepamais.api.database.repository.OrigemRendaRepository;
+import br.com.xepamais.api.database.repository.PedidoRepository;
+import br.com.xepamais.api.database.repository.RendaRepository;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -48,8 +56,12 @@ class FinanceiroControllerTest {
     @Autowired FeiranteRepository feiranteRepository;
     @Autowired OrigemRendaRepository origemRendaRepository;
     @Autowired CategoriaDespesaRepository categoriaDespesaRepository;
+    @Autowired ConsumidorRepository consumidorRepository;
+    @Autowired PedidoRepository pedidoRepository;
+    @Autowired RendaRepository rendaRepository;
 
     private String base;
+    private Feirante feirante;
 
     @BeforeEach
     void prepararFeirante() {
@@ -72,11 +84,40 @@ class FinanceiroControllerTest {
         conta.setEmail(UUID.randomUUID() + "@teste.com");
         conta.setSenha("x");
         conta = contaRepository.save(conta);
-        Feirante feirante = new Feirante();
+        feirante = new Feirante();
         feirante.setConta(conta);
         feirante.setNomeFantasia("Barraca Teste");
         feiranteRepository.save(feirante);
         base = "/api/financeiro/" + conta.getId();
+    }
+
+    // Venda pelo app como o checkout grava: pedido + renda automática ligada a ele
+    private void vendaDoApp(String status, String valor) {
+        Conta conta = new Conta();
+        conta.setNome("Cliente");
+        conta.setEmail(UUID.randomUUID() + "@teste.com");
+        conta.setSenha("x");
+        conta = contaRepository.save(conta);
+        Consumidor consumidor = new Consumidor();
+        consumidor.setConta(conta);
+        consumidorRepository.save(consumidor);
+
+        Pedido pedido = new Pedido();
+        pedido.setConsumidor(consumidor);
+        pedido.setFeirante(feirante);
+        pedido.setStatus(status);
+        pedido.setDataPedido(LocalDateTime.now());
+        pedido.setValorTotal(new BigDecimal(valor));
+        pedidoRepository.save(pedido);
+
+        Renda renda = new Renda();
+        renda.setFeirante(feirante);
+        renda.setOrigem(origemRendaRepository.findByNomeIgnoreCase("Venda de xepa pelo Xepa+").orElseThrow());
+        renda.setPedido(pedido);
+        renda.setDescricao("Pedido app");
+        renda.setValor(new BigDecimal(valor));
+        renda.setData(LocalDate.parse(HOJE));
+        rendaRepository.save(renda);
     }
 
     private String renda(String origem, String descricao, String valor) {
@@ -94,11 +135,15 @@ class FinanceiroControllerTest {
 
     @Test
     void fluxoCompleto_rendasDespesasResumoSaqueHistoricoPlanilha() throws Exception {
-        // Rendas
+        // Venda pelo app não pode ser lançada à mão (criaria saldo de saque falso)
         mvc.perform(post(base + "/rendas").contentType(MediaType.APPLICATION_JSON)
                         .content(renda("Venda de xepa pelo Xepa+", "Pedido app", "100.00")))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.valor").value(100.00));
+                .andExpect(status().isBadRequest());
+        // Vendas do app: 100 já retirado + 40 ainda pendente de retirada
+        vendaDoApp("RETIRADO", "100.00");
+        vendaDoApp("PAGO", "40.00");
+
+        // Rendas
         String criada = mvc.perform(post(base + "/rendas").contentType(MediaType.APPLICATION_JSON)
                         .content(renda("Venda na feira", "Venda de tomate", "50")))
                 .andExpect(status().isCreated())
@@ -122,17 +167,17 @@ class FinanceiroControllerTest {
                 .andReturn().getResponse().getContentAsString();
         String idDespesa = despesa.replaceAll(".*\"id\":(\\d+).*", "$1");
 
-        mvc.perform(get(base + "/rendas")).andExpect(status().isOk()).andExpect(jsonPath("$", hasSize(2)));
+        mvc.perform(get(base + "/rendas")).andExpect(status().isOk()).andExpect(jsonPath("$", hasSize(3)));
         mvc.perform(get(base + "/despesas")).andExpect(status().isOk()).andExpect(jsonPath("$", hasSize(1)));
 
-        // Resumo: rendas 160, despesas 25, lucro 135 (hoje, semana e mês)
+        // Resumo: rendas 200 (100 + 40 do app + 60 manual), despesas 25, lucro 175
         mvc.perform(get(base + "/resumo"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.rendas.hoje").value(160.00))
+                .andExpect(jsonPath("$.rendas.hoje").value(200.00))
                 .andExpect(jsonPath("$.despesas.semana").value(25.00))
-                .andExpect(jsonPath("$.lucro.mes").value(135.00));
+                .andExpect(jsonPath("$.lucro.mes").value(175.00));
 
-        // Saldo para saque = só vendas pelo Xepa+ (100)
+        // Saldo para saque = só vendas pelo Xepa+ já retiradas (100; os 40 pendentes ficam de fora)
         mvc.perform(get(base + "/saldo"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.recebido").value(100.00))
@@ -153,10 +198,10 @@ class FinanceiroControllerTest {
         // Histórico com filtros
         mvc.perform(get(base + "/historico"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.registros", hasSize(3)))
-                .andExpect(jsonPath("$.lucros").value(160.00))
+                .andExpect(jsonPath("$.registros", hasSize(4)))
+                .andExpect(jsonPath("$.lucros").value(200.00))
                 .andExpect(jsonPath("$.gastos").value(25.00))
-                .andExpect(jsonPath("$.saldo").value(135.00));
+                .andExpect(jsonPath("$.saldo").value(175.00));
         mvc.perform(get(base + "/historico").param("tipo", "gasto"))
                 .andExpect(jsonPath("$.registros", hasSize(1)));
         mvc.perform(get(base + "/historico").param("busca", "tomate"))

@@ -82,6 +82,9 @@ public class AtualizacaoBanco implements ApplicationRunner {
                     CONSTRAINT fk_suporte_conta FOREIGN KEY (id_conta) REFERENCES tb_conta(id_conta) ON DELETE SET NULL
                 )""");
 
+        // Foto da feira (aparece para o consumidor em "Feiras perto de você")
+        coluna("tb_feira", "imagem_feira", "VARCHAR(255) NULL");
+
         // Funcionários de cada barraca em cada feira
         executar("tabela tb_funcionario_feira", """
                 CREATE TABLE IF NOT EXISTS tb_funcionario_feira (

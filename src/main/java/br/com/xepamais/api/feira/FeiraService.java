@@ -8,6 +8,7 @@ import br.com.xepamais.api.database.repository.FeiranteRepository;
 import br.com.xepamais.api.database.repository.FuncionarioFeiraRepository;
 import br.com.xepamais.api.feira.dto.FeiraDtos.FeiraRequest;
 import br.com.xepamais.api.feira.dto.FeiraDtos.FeiraResponse;
+import br.com.xepamais.api.imagem.ImagemController;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -282,6 +283,20 @@ public class FeiraService {
             throw invalido("Latitude ou longitude inválida.");
         }
 
+        // imagem: null = mantém a foto atual; "" = tira a foto; senão, endereço salvo em /api/imagens.
+        if (request.imagem() != null) {
+            String imagem = request.imagem().trim();
+            if (imagem.isEmpty()) {
+                feira.setImagem(null);
+            } else {
+                String valida = ImagemController.enderecoValido(imagem);
+                if (valida == null) {
+                    throw invalido("Foto da feira inválida. Envie a foto de novo.");
+                }
+                feira.setImagem(valida);
+            }
+        }
+
         feira.setNome(nome);
         feira.setEndereco(endereco);
         if (numero.isEmpty()) {
@@ -363,6 +378,6 @@ public class FeiraService {
         return new FeiraResponse(feira.getId(), feira.getNome(), feira.getEndereco(), feira.getNumero(),
                 feira.getCep(), feira.getCidade(), feira.getUf(), dias,
                 feira.getHorarioInicio(), feira.getHorarioFim(), feira.getLatitude(), feira.getLongitude(),
-                funcionarios);
+                funcionarios, feira.getImagem());
     }
 }

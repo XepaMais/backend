@@ -57,4 +57,8 @@ public class Feira {
 
     @Column(precision = 9, scale = 6)
     private BigDecimal longitude;
+
+    // Foto da feira enviada pelo feirante ("/api/imagens/12"). Opcional.
+    @Column(name = "imagem_feira", length = 255)
+    private String imagem;
 }

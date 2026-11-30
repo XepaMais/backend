@@ -187,7 +187,7 @@ As feiras precisam ser cadastradas antes das xepas, porque cada xepa é ligada a
 ### O que acontece para o feirante
 - O pedido aparece na Home em "Para retirar".
 - Uma conversa nova surge no Chat, em "Recentes", com a mensagem "Novo pedido nº ... realizado".
-- No Financeiro, o valor já sem a taxa do plano entra em Lucros, na categoria "Venda de xepa pelo Xepa+".
+- No Financeiro, o valor já sem a taxa do plano entra em Lucros, na categoria "Venda de xepa pelo Xepa+". Esse valor só fica disponível para saque depois que a retirada/entrega é confirmada com o código do cliente.
 - A taxa do plano entra em Despesas, na categoria "Taxa do Xepa+".
 
 ### Confirmar a retirada
@@ -220,7 +220,7 @@ Depois disso o status muda para "Retirado" e a conversa vai para "Finalizadas", 
 ### 9.1 Lucros (tela "Veja seus lucros!")
 **Registrar uma renda:**
 1. Clique em "+ Adicionar renda".
-2. Em "Como você ganhou essa renda?", escolha a origem: Venda na feira, Venda de xepa pelo Xepa+, Encomenda, Entrega em domicílio, Venda para comércio ou Outros.
+2. Em "Como você ganhou essa renda?", escolha a origem: Venda na feira, Encomenda, Entrega em domicílio, Venda para comércio ou Outros. (As vendas pelo app, "Venda de xepa pelo Xepa+", entram sozinhas e não podem ser lançadas à mão.)
 3. Preencha a descrição, a feira (opcional), o valor e a data.
 4. Clique em "Salvar".
 

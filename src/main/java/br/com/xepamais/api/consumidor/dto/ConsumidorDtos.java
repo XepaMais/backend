@@ -48,8 +48,10 @@ public final class ConsumidorDtos {
     public record RecebimentoRequest(String tipo, EnderecoRequest endereco, List<FreteFeiraRequest> fretes) {}
 
     // itens vazio = usa o carrinho salvo na API. metodoPagamento: PIX
+    // totalEsperado (opcional): total que a pessoa viu na tela; se o calculado pela API for outro
+    // (preço mudou), a compra é recusada com 409 em vez de cobrar um valor diferente.
     public record CheckoutRequest(List<ItemCarrinhoRequest> itens, RecebimentoRequest recebimento,
-                                  String metodoPagamento) {}
+                                  String metodoPagamento, BigDecimal totalEsperado) {}
 
     public record ItemPedidoResponse(Integer id, Integer idFeirante, String nome, String categoria,
                                      String descricao, String imagem, String barraca, String feira,

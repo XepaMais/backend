@@ -19,6 +19,9 @@ public interface RendaRepository extends JpaRepository<Renda, Integer> {
     // Renda automática da venda pelo app
     Optional<Renda> findByPedido_Id(Integer idPedido);
 
-    @Query("select coalesce(sum(r.valor), 0) from Renda r where r.feirante.id = :idFeirante and r.origem.nome = :origem")
-    BigDecimal somarPorOrigem(@Param("idFeirante") Integer idFeirante, @Param("origem") String origem);
+    // Saldo de saque: rendas automáticas de pedidos do app que já foram retirados/entregues
+    @Query("""
+            select coalesce(sum(r.valor), 0) from Renda r
+            where r.feirante.id = :idFeirante and r.pedido is not null and r.pedido.status = 'RETIRADO'""")
+    BigDecimal somarVendasRetiradas(@Param("idFeirante") Integer idFeirante);
 }

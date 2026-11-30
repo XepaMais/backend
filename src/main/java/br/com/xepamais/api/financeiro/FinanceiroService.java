@@ -122,6 +122,12 @@ public class FinanceiroService {
             throw erro(HttpStatus.BAD_REQUEST, "Envie os dados da renda.");
         }
         String nomeOrigem = textoObrigatorio(request.origem(), "a origem da renda", 60);
+        // Vendas pelo app entram sozinhas (com o pedido) e formam o saldo de saque:
+        // um lançamento manual com essa origem criaria saldo que não existe.
+        if (ORIGEM_XEPA.equalsIgnoreCase(nomeOrigem)) {
+            throw erro(HttpStatus.BAD_REQUEST,
+                    "Vendas pelo Xepa+ são lançadas automaticamente. Escolha outra origem.");
+        }
         OrigemRenda origem = origemRendaRepository.findByNomeIgnoreCase(nomeOrigem).orElse(null);
         if (origem == null) {
             throw erro(HttpStatus.BAD_REQUEST, "Origem de renda inválida.");
@@ -237,7 +243,8 @@ public class FinanceiroService {
     }
 
     private SaldoResponse saldo(Feirante feirante) {
-        BigDecimal recebido = rendaRepository.somarPorOrigem(feirante.getId(), ORIGEM_XEPA);
+        // Só vendas do app já retiradas/entregues: pedido pendente ainda pode ser cancelado e estornado
+        BigDecimal recebido = rendaRepository.somarVendasRetiradas(feirante.getId());
         BigDecimal sacado = saqueRepository.somarNaoRecusados(feirante.getId());
         return new SaldoResponse(dinheiro(recebido), dinheiro(sacado), dinheiro(recebido.subtract(sacado)));
     }

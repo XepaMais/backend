@@ -157,13 +157,24 @@ class PlanoEnderecoTest {
                                 + idFeira + "}"))
                 .andReturn().getResponse().getContentAsString();
         Integer idXepa = JsonPath.read(xepa, "$.id");
+        String nomeFeira = feiraRepository.findById(idFeira).orElseThrow().getNome();
+        String compra = """
+                {"itens":[{"idXepa":%d,"quantidade":1}],
+                 "recebimento":{"tipo":"entrega","endereco":{"cep":"01310-100","logradouro":"Av. Paulista",
+                 "numero":"1000","complemento":"ap 5","bairro":"Bela Vista","cidade":"São Paulo","uf":"sp"}%s}}""";
+        // Entrega sem o frete calculado não passa (seria entrega de graça)
         mvc.perform(post("/api/consumidor/" + contaConsumidor + "/pedidos").contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"itens":[{"idXepa":%d,"quantidade":1}],
-                                 "recebimento":{"tipo":"entrega","endereco":{"cep":"01310-100","logradouro":"Av. Paulista",
-                                 "numero":"1000","complemento":"ap 5","bairro":"Bela Vista","cidade":"São Paulo","uf":"sp"}}}"""
-                                .formatted(idXepa)))
-                .andExpect(status().isCreated());
+                        .content(compra.formatted(idXepa, "")))
+                .andExpect(status().isBadRequest());
+        // Frete fora da tabela do app também não
+        mvc.perform(post("/api/consumidor/" + contaConsumidor + "/pedidos").contentType(MediaType.APPLICATION_JSON)
+                        .content(compra.formatted(idXepa, ",\"fretes\":[{\"feira\":\"" + nomeFeira + "\",\"valor\":0.01}]")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/consumidor/" + contaConsumidor + "/pedidos").contentType(MediaType.APPLICATION_JSON)
+                        .content(compra.formatted(idXepa, ",\"fretes\":[{\"feira\":\"" + nomeFeira + "\",\"valor\":6.79}]")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$[0].taxaEntrega").value(6.79))
+                .andExpect(jsonPath("$[0].total").value(16.79));
         mvc.perform(get(endereco))
                 .andExpect(jsonPath("$.tipo").value("entrega"))
                 .andExpect(jsonPath("$.endereco.logradouro").value("Av. Paulista"))

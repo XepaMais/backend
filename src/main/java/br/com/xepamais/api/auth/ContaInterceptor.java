@@ -4,20 +4,28 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
+import java.util.Map;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Set;
 
-// Rotas com {idConta} só respondem ao dono da conta
+// Toda rota com {idConta} só responde ao dono da conta (token válido da mesma conta).
+//
+// O id é lido das variáveis que o próprio Spring extraiu ao escolher o controller, e não do texto
+// cru do endereço: assim "/api/conta/%35/perfil" (dígito codificado) ou "/api/conta;x=1/5/perfil"
+// (parâmetro de caminho) não escapam da verificação. Qualquer rota nova com {idConta} já nasce
+// protegida, mesmo fora dos prefixos atuais.
 @Configuration
 public class ContaInterceptor implements HandlerInterceptor, WebMvcConfigurer {
     public static final String ATRIBUTO_CONTA = "idContaLogada";
     public static final String ATRIBUTO_SESSAO = "idSessaoLogada";
-    private static final Pattern ROTA_DA_CONTA =
-            Pattern.compile("^/api/(?:consumidor|feirante|financeiro|conta|feiras/feirante)/(\\d+)(?:/.*)?$");
+    private static final String VARIAVEL_CONTA = "idConta";
+
+    // Rotas sem {idConta} que mesmo assim exigem login (o dono vem do token).
+    private static final Set<String> EXIGEM_LOGIN = Set.of("POST /api/imagens");
 
     private final SessaoService sessoes;
 
@@ -28,18 +36,21 @@ public class ContaInterceptor implements HandlerInterceptor, WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(this)
-                .addPathPatterns("/api/consumidor/**", "/api/feirante/**", "/api/financeiro/**",
-                        "/api/conta/**", "/api/feiras/feirante/**", "/api/imagens");
+                .addPathPatterns("/api/**")
+                // O painel admin tem token próprio (AdminInterceptor)
+                .excludePathPatterns("/api/admin/**");
     }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         if ("OPTIONS".equalsIgnoreCase(request.getMethod())) return true;
-        String caminho = request.getRequestURI().substring(request.getContextPath().length());
-        Matcher rota = ROTA_DA_CONTA.matcher(caminho);
-        boolean envioDeFoto = caminho.equals("/api/imagens");
-        // Rotas sem conta no caminho continuam abertas
-        if (!rota.matches() && !envioDeFoto) return true;
+
+        String idNaRota = variavelDaRota(request);
+        String padrao = (String) request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        boolean exigeLogin = idNaRota != null
+                || EXIGEM_LOGIN.contains(request.getMethod().toUpperCase() + " " + padrao);
+        // Rotas públicas (vitrine, feiras, planos, login...) continuam abertas
+        if (!exigeLogin) return true;
 
         String cabecalho = request.getHeader("Authorization");
         String token = null;
@@ -51,12 +62,30 @@ public class ContaInterceptor implements HandlerInterceptor, WebMvcConfigurer {
         if (logada.isEmpty()) {
             return negar(response, HttpServletResponse.SC_UNAUTHORIZED, "Sessão expirada. Entre novamente.");
         }
-        if (rota.matches() && !rota.group(1).equals(String.valueOf(logada.get().idConta()))) {
+        if (idNaRota != null && !mesmaConta(idNaRota, logada.get().idConta())) {
             return negar(response, HttpServletResponse.SC_FORBIDDEN, "Você não tem acesso a esta conta.");
         }
         request.setAttribute(ATRIBUTO_CONTA, logada.get().idConta());
         request.setAttribute(ATRIBUTO_SESSAO, logada.get().idSessao());
         return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String variavelDaRota(HttpServletRequest request) {
+        Object variaveis = request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
+        if (variaveis instanceof Map<?, ?> mapa) {
+            return ((Map<String, String>) mapa).get(VARIAVEL_CONTA);
+        }
+        return null;
+    }
+
+    // Compara como número ("007" e "7" são a mesma conta para o controller)
+    private static boolean mesmaConta(String idNaRota, Integer idLogado) {
+        try {
+            return Integer.valueOf(idNaRota.trim()).equals(idLogado);
+        } catch (NumberFormatException ex) {
+            return false;
+        }
     }
 
     private boolean negar(HttpServletResponse response, int status, String mensagem) throws Exception {
